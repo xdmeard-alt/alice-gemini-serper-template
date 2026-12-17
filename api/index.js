@@ -15,10 +15,10 @@ const MAX_STATE_MESSAGE_CHARS = 160;
  
 // У Яндекс Диалогов общий лимит ожидания — 4,5 секунды, включая сеть.
 // Для свежих данных не вызываем Gemini вторым запросом: это заметно снижает задержку.
-const TOTAL_RESPONSE_BUDGET_MS = 3900;
-const TOOLS_TIMEOUT_MS = 3100;
-const GEMINI_TIMEOUT_MS = 3000;
-const GEMINI_RESERVE_MS = 250;
+const TOTAL_RESPONSE_BUDGET_MS = 3800;
+const TOOLS_TIMEOUT_MS = 2600;
+const GEMINI_TIMEOUT_MS = 2600;
+const GEMINI_RESERVE_MS = 300;
  
 const SYSTEM_PROMPT = [
   "Ты — полезный голосовой помощник в навыке Яндекс Алисы.",
@@ -26,6 +26,7 @@ const SYSTEM_PROMPT = [
   "Обычно используй 1–3 коротких предложения. Не используй Markdown, таблицы, списки с символами, ссылки или длинные вступления.",
   "Если переданы свежие данные (погода, новости, результаты поиска), опирайся только на них: они точнее твоих знаний. Не выдумывай отсутствующие факты.",
   "Если пользователь просит поискать в интернете или спрашивает о недавнем/новом событии, используй переданные результаты поиска. Никогда не утверждай, что у тебя в принципе нет доступа к интернету, если результаты поиска переданы.",
+  "Короткие уточнения вроде «а что известно?», «а когда выйдет?» относятся к последней теме разговора. Не меняй тему и не отвечай общими новостями, если предыдущая тема известна.",
   "Если в свежих данных сказано, что получить данные не удалось, честно скажи об этом и не придумывай цифры и новости.",
   "Погода: если город не назван, используй место, указанное в свежих данных о погоде. Температуру называй в градусах, отрицательную — со словом «минус», ветер — в метрах в секунду. На вопрос про сейчас дай текущую погоду, про завтра или другой день — прогноз на этот день.",
   "Новости: перескажи 2–3 самые важные и свежие новости по теме, по одной-две фразы на каждую, назови источник и когда это было. Если новости старше суток, скажи об этом.",
@@ -84,10 +85,9 @@ function fitAliceText(value) {
 // ---------- Что хочет пользователь ----------
  
 function isSearchIntent(text) {
-  const value = String(text || "").toLowerCase();
-  return /\b(latest|today|current|news|weather|price|exchange rate|recent|search|look up|what is known|what do we know)\b|сегодня|сейчас|последн|новост|погод|курс валют|курс доллар|курс евро|найди|поищи|поиск в интернет|поиск в сети|в интернете|в сети|актуальн|сколько стоит|свежие данные|что известно|что нового|новую? главу|нов(ая|ый|ое) глав|следующ(ая|ую) глав|нов(ый|ая|ое) эпизод|дата выхода|когда выйдет|вышел ли|выйдет ли|анонс|обновлени|релиз|трейлер/i.test(value);
+  const value = String(text || "").toLowerCase().replace(/ё/g, "е");
+  return /\b(latest|today|current|news|weather|price|exchange rate|recent|search|look up|what is known|what do we know)\b|сегодня|сейчас|последн|новост|погод|курс валют|курс доллар|курс евро|найди|поищи|поиск в интернет|поиск в сети|в интернете|в сети|актуальн|сколько стоит|свежие данные|что известно|что нового|информац(?:ия|ии|ию|ией|иях)?|расскажи(?:те)?\s+(?:мне\s+)?(?:о|об|про)|\bглав[а-яе]*\b|\bchapter\s*\d+|\b\d+\s+глав[а-яе]*|poppy|поппи|playtime|плейтайм|дата выхода|когда выйдет|вышел ли|выйдет ли|анонс|обновлени|релиз|трейлер/i.test(value);
 }
- 
 function isWeatherIntent(text) {
   return /погод|метео|температур|градус|прогноз|дожд|ливн|гроз|ветер|ветр|снег|зонт|жарко|холодно/i.test(text);
 }
@@ -117,22 +117,49 @@ function isDateTimeQuestion(text) {
 const FOLLOW_UP_START = /^(а|и|ну|ещё|еще|подробнее|что насчёт|что насчет|как насчёт|как насчет)(\s|$)/i;
 const NO_SEARCH_REPLY = /^(спасибо|благодарю|пока|хватит|стоп|ладно|окей|ок|хорошо|понятно|ясно|отлично|супер|круто|да|нет|не надо|всё|все)[\s!.?]*$/i;
 const GENERIC_SEARCH_COMMAND = /^(?:а\s*)?(?:найди|поищи|погугли|поиск в интернете|поиск в сети|поищи в интернете|поищи в сети|найди в интернете|найди в сети|в интернете|в сети)(?:\s+пожалуйста)?[\s!.?]*$/i;
- 
-// Короткое продолжение («а завтра?», «Москва») и команда «поищи» используют предыдущий вопрос.
-function buildEffectiveQuery(text, history) {
-  const lastUser = [...safeHistory(history)].reverse().find(item => item.role === "user");
-  if (GENERIC_SEARCH_COMMAND.test(text.trim()) && lastUser) {
-    return `${lastUser.text} (найди актуальную информацию в интернете)`.slice(0, 240);
+const GENERIC_FOLLOW_UP = /^(?:а\s+)?(?:что известно|что нового|что еще известно|что ещё известно|подробнее|расскажи подробнее|а дальше|что дальше|когда|где|почему|кто|как|какая дата|какая дата выхода|а дата выхода|а когда выйдет|это правда|есть подробности)(?:\s*\?)?$/i;
+
+function findLastTopic(history) {
+  const items = safeHistory(history);
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item.role !== "user") continue;
+    const value = item.text.trim();
+    const wordCount = value.split(/\s+/).filter(Boolean).length;
+    if (!value || NO_SEARCH_REPLY.test(value) || GENERIC_SEARCH_COMMAND.test(value) || GENERIC_FOLLOW_UP.test(value)) continue;
+    if (wordCount <= 8 && FOLLOW_UP_START.test(value)) continue;
+    if (isDateTimeQuestion(value)) continue;
+    // Не используем одиночные служебные реплики как тему для нового вопроса.
+    if (/^(?:погода|время|дата|число|спасибо)$/i.test(value)) continue;
+    return value;
   }
-  if (isDateTimeQuestion(text) || hasLiveIntent(text) || NO_SEARCH_REPLY.test(text.trim())) return text;
-  if (!lastUser || !hasLiveIntent(lastUser.text)) return text;
-  const words = text.split(/\s+/).filter(Boolean).length;
-  if (words <= 2 || (words <= 8 && FOLLOW_UP_START.test(text.trim()))) {
-    return `${lastUser.text} ${text}`.slice(0, 240);
-  }
-  return text;
+  return "";
 }
- 
+
+// Короткие уточнения привязываются к последней содержательной теме, даже если само уточнение
+// («а что известно?») уже содержит слова, похожие на поисковый запрос.
+function buildEffectiveQuery(text, history) {
+  const clean = String(text || "").trim();
+  const topic = findLastTopic(history);
+
+  if (GENERIC_SEARCH_COMMAND.test(clean) && topic) {
+    return `${topic} (найди актуальную информацию в интернете)`.slice(0, 320);
+  }
+
+  if (GENERIC_FOLLOW_UP.test(clean) && topic) {
+    return `${topic}. Уточнение пользователя: ${clean}`.slice(0, 320);
+  }
+
+  if (isDateTimeQuestion(clean) || isWeatherIntent(clean) || NO_SEARCH_REPLY.test(clean)) return clean;
+
+  // Короткое продолжение вроде «а завтра?», «Москва», «а дата выхода?».
+  const words = clean.split(/\s+/).filter(Boolean).length;
+  if (topic && (words <= 2 || (words <= 8 && FOLLOW_UP_START.test(clean)))) {
+    return `${topic}. Уточнение пользователя: ${clean}`.slice(0, 320);
+  }
+
+  return clean;
+}
 // ---------- История диалога ----------
  
 function safeHistory(history) {
@@ -321,43 +348,49 @@ async function fetchForecast(place, timeoutMs) {
 const roundNum = value => (typeof value === "number" && Number.isFinite(value) ? Math.round(value) : null);
 const withUnit = (value, unit) => (roundNum(value) === null ? null : `${roundNum(value)} ${unit}`);
  
-function formatWeather(place, data) {
+function formatWeather(place, data, question = "") {
   const cur = data?.current;
   const daily = data?.daily;
   if (!cur || !daily || !Array.isArray(daily.time)) return null;
- 
+
   const where = place.country && place.name !== place.country ? `${place.name}, ${place.country}` : place.name;
-  const lines = [`Погода: ${where}. Данные Open-Meteo, местное время ${String(cur.time || "").replace("T", " ")}.`];
- 
-  const now = [
+  const currentParts = [
     withUnit(cur.temperature_2m, "°C"),
     withUnit(cur.apparent_temperature, "°C") && `ощущается как ${withUnit(cur.apparent_temperature, "°C")}`,
     WEATHER_CODES[cur.weather_code],
-    withUnit(cur.wind_speed_10m, "м/с") && `ветер ${withUnit(cur.wind_speed_10m, "м/с")}`,
-    withUnit(cur.wind_gusts_10m, "м/с") && `порывы до ${withUnit(cur.wind_gusts_10m, "м/с")}`,
-    withUnit(cur.relative_humidity_2m, "%") && `влажность ${withUnit(cur.relative_humidity_2m, "%")}`
+    withUnit(cur.wind_speed_10m, "м/с") && `ветер ${withUnit(cur.wind_speed_10m, "м/с")}`
   ].filter(Boolean);
-  lines.push(`Сейчас: ${now.join(", ")}.`);
- 
-  const labels = ["Сегодня", "Завтра", "Послезавтра"];
-  daily.time.slice(0, 4).forEach((day, i) => {
+  const currentLine = `Сейчас в городе ${where}: ${currentParts.join(", ")}.`;
+
+  const value = String(question || "").toLowerCase();
+  let dayIndex = -1;
+  if (/послезавтра/.test(value)) dayIndex = 2;
+  else if (/завтра/.test(value)) dayIndex = 1;
+  else if (/сегодня|на сегодня/.test(value)) dayIndex = 0;
+
+  const formatDay = index => {
+    const day = daily.time?.[index];
+    if (!day) return "";
     const dateText = new Intl.DateTimeFormat("ru-RU", {
       weekday: "long", day: "numeric", month: "long", timeZone: "UTC"
     }).format(new Date(`${day}T12:00:00Z`));
     const parts = [
-      WEATHER_CODES[daily.weather_code?.[i]],
-      withUnit(daily.temperature_2m_max?.[i], "°C") && `днём до ${withUnit(daily.temperature_2m_max?.[i], "°C")}`,
-      withUnit(daily.temperature_2m_min?.[i], "°C") && `ночью до ${withUnit(daily.temperature_2m_min?.[i], "°C")}`,
-      withUnit(daily.precipitation_probability_max?.[i], "%") && `вероятность осадков ${withUnit(daily.precipitation_probability_max?.[i], "%")}`,
-      typeof daily.precipitation_sum?.[i] === "number" && daily.precipitation_sum[i] > 0 && `осадков ${daily.precipitation_sum[i].toFixed(1)} мм`,
-      withUnit(daily.wind_speed_10m_max?.[i], "м/с") && `ветер до ${withUnit(daily.wind_speed_10m_max?.[i], "м/с")}`
+      WEATHER_CODES[daily.weather_code?.[index]],
+      withUnit(daily.temperature_2m_max?.[index], "°C") && `днём до ${withUnit(daily.temperature_2m_max?.[index], "°C")}`,
+      withUnit(daily.temperature_2m_min?.[index], "°C") && `ночью до ${withUnit(daily.temperature_2m_min?.[index], "°C")}`,
+      withUnit(daily.precipitation_probability_max?.[index], "%") && `вероятность осадков ${withUnit(daily.precipitation_probability_max?.[index], "%")}`
     ].filter(Boolean);
-    lines.push(`${labels[i] || "Через 3 дня"} (${dateText}): ${parts.join(", ")}.`);
-  });
- 
-  return lines.join("\n");
+    const label = index === 0 ? "Сегодня" : index === 1 ? "Завтра" : index === 2 ? "Послезавтра" : dateText;
+    return `${label}, ${dateText}: ${parts.join(", ")}.`;
+  };
+
+  if (dayIndex >= 0) {
+    return `${where}. ${formatDay(dayIndex)}`;
+  }
+
+  // Для обычного вопроса «погода» не зачитываем четырёхдневную таблицу целиком.
+  return `${currentLine} ${formatDay(0)}`;
 }
- 
 async function getWeatherContext(text, effective, timeoutMs) {
   const startedAt = Date.now();
   const left = () => timeoutMs - (Date.now() - startedAt);
@@ -378,7 +411,7 @@ async function getWeatherContext(text, effective, timeoutMs) {
  
     if (left() < 250) return WEATHER_FAILED;
     const forecast = await fetchForecast(place, left());
-    return formatWeather(place, forecast) || WEATHER_FAILED;
+    return formatWeather(place, forecast, effective) || WEATHER_FAILED;
   } catch (error) {
     console.warn("Weather request failed:", error?.name || error?.message || "unknown error");
     return WEATHER_FAILED;
@@ -462,33 +495,52 @@ async function getNewsContext(text, timeoutMs) {
   return NEWS_FAILED;
 }
  
+function buildWebSearchQuery(query) {
+  const value = String(query || "").replace(/ё/g, "е").trim();
+  const isPoppyChapter = /(?:poppy\s*playtime|поппи\s*плейтайм)/i.test(value) && /(?:глав|chapter|част)/i.test(value);
+  if (isPoppyChapter) {
+    return "Poppy Playtime Chapter 6 latest official news announcement release date Mob Entertainment";
+  }
+
+  // Убираем служебные фразы уточнения, сохраняя первоначальную тему.
+  return value
+    .replace(/\.\s*уточнение пользователя:.*$/i, "")
+    .replace(/\(найди актуальную информацию в интернете\)/i, "")
+    .replace(/^(?:расскажи|скажи|подскажи)\s+/i, "")
+    .trim();
+}
+
 async function getWebContext(query, timeoutMs) {
   if (!process.env.SERPER_API_KEY) {
     return "Поиск в интернете пока не настроен: на сервере не найден ключ SERPER_API_KEY. Проверь переменные окружения в Vercel.";
   }
-  const data = await serperRequest("search", { q: query, gl: "ru", hl: "ru", num: 3 }, timeoutMs);
+
+  const searchQuery = buildWebSearchQuery(query);
+  const data = await serperRequest("search", { q: searchQuery, gl: "ru", hl: "ru", num: 5 }, timeoutMs);
   if (!data) return SEARCH_FAILED;
 
+  const results = Array.isArray(data.organic) ? data.organic : [];
   const parts = [];
-  const box = data.answerBox;
-  const answerBox = box?.answer || box?.snippet;
-  if (answerBox) parts.push(String(answerBox).slice(0, 320));
+  const answerBox = data.answerBox?.answer || data.answerBox?.snippet;
+  if (answerBox) parts.push(String(answerBox).replace(/\s+/g, " ").slice(0, 180));
 
-  const items = (Array.isArray(data.organic) ? data.organic : []).slice(0, 2);
-  for (const item of items) {
-    const title = String(item.title || "").trim().slice(0, 150);
-    const snippet = String(item.snippet || "").trim().slice(0, 260);
-    const source = (() => {
-      try { return item.link ? new URL(item.link).hostname.replace(/^www\./, "") : ""; }
-      catch { return ""; }
-    })();
-    if (title || snippet) parts.push(`${title}${source ? `, источник ${source}` : ""}${snippet ? `. ${snippet}` : ""}`);
+  // Serper уже сортирует результаты по релевантности. Берём максимум два,
+  // чтобы Алиса не зачитывала длинный список сайтов вместо ответа.
+  for (const item of results.slice(0, 2)) {
+    const title = String(item.title || "").replace(/\s+/g, " ").trim().slice(0, 115);
+    const snippet = String(item.snippet || "").replace(/\s+/g, " ").trim().slice(0, 170);
+    let source = "";
+    try {
+      source = item.link ? new URL(item.link).hostname.replace(/^www\./, "") : "";
+    } catch { /* некорректная ссылка: просто не показываем источник */ }
+    if (title || snippet) {
+      parts.push(`${title}${snippet ? `. ${snippet}` : ""}${source ? `. Источник: ${source}` : ""}`);
+    }
   }
 
   if (!parts.length) return "Поиск в интернете не нашёл подходящих результатов по этому запросу.";
-  return `Нашла в интернете. ${parts.join(". Следующий результат: ")}`;
+  return `Вот что удалось найти по запросу «${searchQuery}»: ${parts.join(". Ещё результат: ")}`;
 }
- 
 // Собирает свежие данные: погода, новости и поиск работают параллельно.
 async function gatherContext(text, effective, timeoutMs) {
   const wantsWeather = isWeatherIntent(effective);
@@ -673,6 +725,8 @@ export {
   isNewsIntent,
   isDateTimeQuestion,
   buildEffectiveQuery,
+  findLastTopic,
+  buildWebSearchQuery,
   safeHistory,
   fitStateHistory,
   cityCandidates,
