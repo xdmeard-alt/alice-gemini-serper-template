@@ -1,10 +1,10 @@
 // Голосовой помощник для Яндекс Алисы: Gemini + погода (Open-Meteo) + новости и поиск (Serper).
 // Настроен для жителя Сочи: время и погода по умолчанию — Сочи (Europe/Moscow).
-
+ 
 const DEFAULT_MODEL = "gemini-3.5-flash-lite";
 const DEFAULT_TIMEZONE = "Europe/Moscow"; // Сочи живёт по московскому времени
 const HOME_PLACE = { name: "Сочи", country: "Россия", latitude: 43.5855, longitude: 39.7231 };
-
+ 
 const MAX_HISTORY_MESSAGES = 8;
 const MAX_HISTORY_MESSAGE_CHARS = 1200;
 const MAX_ALICE_TEXT = 1024;
@@ -12,24 +12,26 @@ const MAX_ALICE_TEXT = 1024;
 // Кириллица занимает 2 байта на символ, поэтому храним только короткий хвост диалога.
 const MAX_STATE_BYTES = 800;
 const MAX_STATE_MESSAGE_CHARS = 160;
-
-// Алиса ждёт ответ не дольше 4,5 секунды: оставляем запас.
-const TOTAL_RESPONSE_BUDGET_MS = 3600;
-const TOOLS_TIMEOUT_MS = 1300; // погода, новости и поиск работают параллельно в этом окне
-const GEMINI_TIMEOUT_MS = 2500;
-const GEMINI_RESERVE_MS = 400;
-
+ 
+// У Яндекс Диалогов общий лимит ожидания — 4,5 секунды, включая сеть.
+// Для свежих данных не вызываем Gemini вторым запросом: это заметно снижает задержку.
+const TOTAL_RESPONSE_BUDGET_MS = 3900;
+const TOOLS_TIMEOUT_MS = 3100;
+const GEMINI_TIMEOUT_MS = 3000;
+const GEMINI_RESERVE_MS = 250;
+ 
 const SYSTEM_PROMPT = [
-  "Ты — полезный голосовой помощник в навыке Яндекс Алисы. Пользователь живёт в Сочи.",
+  "Ты — полезный голосовой помощник в навыке Яндекс Алисы.",
   "Отвечай естественно, по-русски, кратко и так, чтобы ответ было удобно слушать.",
   "Обычно используй 1–3 коротких предложения. Не используй Markdown, таблицы, списки с символами, ссылки или длинные вступления.",
   "Если переданы свежие данные (погода, новости, результаты поиска), опирайся только на них: они точнее твоих знаний. Не выдумывай отсутствующие факты.",
+  "Если пользователь просит поискать в интернете или спрашивает о недавнем/новом событии, используй переданные результаты поиска. Никогда не утверждай, что у тебя в принципе нет доступа к интернету, если результаты поиска переданы.",
   "Если в свежих данных сказано, что получить данные не удалось, честно скажи об этом и не придумывай цифры и новости.",
-  "Погода: если город не назван, это Сочи. Температуру называй в градусах, отрицательную — со словом «минус», ветер — в метрах в секунду. На вопрос про сейчас дай текущую погоду, про завтра или другой день — прогноз на этот день.",
+  "Погода: если город не назван, используй место, указанное в свежих данных о погоде. Температуру называй в градусах, отрицательную — со словом «минус», ветер — в метрах в секунду. На вопрос про сейчас дай текущую погоду, про завтра или другой день — прогноз на этот день.",
   "Новости: перескажи 2–3 самые важные и свежие новости по теме, по одной-две фразы на каждую, назови источник и когда это было. Если новости старше суток, скажи об этом.",
   "Если не знаешь ответа, честно скажи об этом."
 ].join(" ");
-
+ 
 // Коды погоды WMO, которые отдаёт Open-Meteo.
 const WEATHER_CODES = {
   0: "ясно", 1: "преимущественно ясно", 2: "переменная облачность", 3: "пасмурно",
@@ -43,11 +45,11 @@ const WEATHER_CODES = {
   85: "небольшой снегопад", 86: "сильный снегопад",
   95: "гроза", 96: "гроза с градом", 99: "сильная гроза с градом"
 };
-
+ 
 const WEATHER_FAILED = "Погода: получить данные не удалось.";
 const NEWS_FAILED = "Свежие новости: получить их не удалось или по этой теме ничего не нашлось.";
 const SEARCH_FAILED = "Поиск в интернете: результатов получить не удалось.";
-
+ 
 function aliceResponse(text, endSession = false, history = []) {
   return {
     version: "1.0",
@@ -58,15 +60,15 @@ function aliceResponse(text, endSession = false, history = []) {
     session_state: { history: fitStateHistory(history) }
   };
 }
-
+ 
 function fitAliceText(value) {
   const text = String(value ?? "")
     .replace(/[\r\n\t]+/g, " ")
     .replace(/\s{2,}/g, " ")
     .trim();
-
+ 
   if (text.length <= MAX_ALICE_TEXT) return text || "Не удалось подготовить ответ.";
-
+ 
   const candidate = text.slice(0, MAX_ALICE_TEXT - 1);
   const sentenceEnd = Math.max(
     candidate.lastIndexOf(". "),
@@ -74,41 +76,55 @@ function fitAliceText(value) {
     candidate.lastIndexOf("? ")
   );
   if (sentenceEnd >= 300) return candidate.slice(0, sentenceEnd + 1).trim();
-
+ 
   const lastSpace = candidate.lastIndexOf(" ");
   return (lastSpace > 200 ? candidate.slice(0, lastSpace) : candidate).trim() + "…";
 }
-
+ 
 // ---------- Что хочет пользователь ----------
-
+ 
 function isSearchIntent(text) {
-  return /\b(latest|today|current|news|weather|price|exchange rate|recent|search|look up)\b|сегодня|сейчас|последн|новост|погод|курс валют|курс доллар|курс евро|найди|поищи|актуальн|сколько стоит|свежие данные/i.test(text);
+  const value = String(text || "").toLowerCase();
+  return /\b(latest|today|current|news|weather|price|exchange rate|recent|search|look up|what is known|what do we know)\b|сегодня|сейчас|последн|новост|погод|курс валют|курс доллар|курс евро|найди|поищи|поиск в интернет|поиск в сети|в интернете|в сети|актуальн|сколько стоит|свежие данные|что известно|что нового|новую? главу|нов(ая|ый|ое) глав|следующ(ая|ую) глав|нов(ый|ая|ое) эпизод|дата выхода|когда выйдет|вышел ли|выйдет ли|анонс|обновлени|релиз|трейлер/i.test(value);
 }
-
+ 
 function isWeatherIntent(text) {
   return /погод|метео|температур|градус|прогноз|дожд|ливн|гроз|ветер|ветр|снег|зонт|жарко|холодно/i.test(text);
 }
-
+ 
 function isNewsIntent(text) {
   return /новост|что нового|что новенького|что происходит|что случилось|что произошло|последние события|свежие события|сводк/i.test(text);
 }
-
+ 
 function hasLiveIntent(text) {
   return isSearchIntent(text) || isWeatherIntent(text) || isNewsIntent(text);
 }
-
+ 
 // Вопросы про дату и время не нужно искать в интернете: ответ берётся из системной подсказки.
 function isDateTimeQuestion(text) {
-  return /(?:какое|какой|какая|который|сколько)\s+(?:сейчас\s+|сегодня\s+)?(?:число|дата|день недели|день|месяц|год|час|время|времени)(?:\s+сейчас|\s+сегодня)?[\s?.!]*$/i.test(String(text || "").trim());
+  const value = String(text || "").toLowerCase().trim().replace(/[?.!,]+$/g, "").replace(/\s+/g, " ");
+  // Короткие команды не должны склеиваться с прошлым запросом.
+  if (/^(?:а\s+)?(?:время|времени|час|который час|сколько времени|дата|число|сегодняшняя дата|день недели|какой сегодня день|сейчас)$/.test(value)) {
+    return true;
+  }
+  const hasDateOrTime = /(?:числ|дат|день недели|день месяца|месяц|год|врем|час)/i.test(value);
+  const asksForCurrentValue =
+    /(?:^|\s)(?:сегодня|сейчас|какой|какая|какое|сколько|назови|скажи|подскажи|который)(?=$|[\s?.!,])/i.test(value) ||
+    /(?:текущ|сегодняшн)/i.test(value);
+  return hasDateOrTime && asksForCurrentValue;
 }
-
+ 
 const FOLLOW_UP_START = /^(а|и|ну|ещё|еще|подробнее|что насчёт|что насчет|как насчёт|как насчет)(\s|$)/i;
 const NO_SEARCH_REPLY = /^(спасибо|благодарю|пока|хватит|стоп|ладно|окей|ок|хорошо|понятно|ясно|отлично|супер|круто|да|нет|не надо|всё|все)[\s!.?]*$/i;
-
-// Короткое продолжение («а завтра?», «Москва», «а про Китай») склеивается с прошлым вопросом.
+const GENERIC_SEARCH_COMMAND = /^(?:а\s*)?(?:найди|поищи|погугли|поиск в интернете|поиск в сети|поищи в интернете|поищи в сети|найди в интернете|найди в сети|в интернете|в сети)(?:\s+пожалуйста)?[\s!.?]*$/i;
+ 
+// Короткое продолжение («а завтра?», «Москва») и команда «поищи» используют предыдущий вопрос.
 function buildEffectiveQuery(text, history) {
-  if (hasLiveIntent(text) || NO_SEARCH_REPLY.test(text.trim())) return text;
   const lastUser = [...safeHistory(history)].reverse().find(item => item.role === "user");
+  if (GENERIC_SEARCH_COMMAND.test(text.trim()) && lastUser) {
+    return `${lastUser.text} (найди актуальную информацию в интернете)`.slice(0, 240);
+  }
+  if (isDateTimeQuestion(text) || hasLiveIntent(text) || NO_SEARCH_REPLY.test(text.trim())) return text;
   if (!lastUser || !hasLiveIntent(lastUser.text)) return text;
   const words = text.split(/\s+/).filter(Boolean).length;
   if (words <= 2 || (words <= 8 && FOLLOW_UP_START.test(text.trim()))) {
@@ -116,9 +132,9 @@ function buildEffectiveQuery(text, history) {
   }
   return text;
 }
-
+ 
 // ---------- История диалога ----------
-
+ 
 function safeHistory(history) {
   if (!Array.isArray(history)) return [];
   return history
@@ -126,7 +142,7 @@ function safeHistory(history) {
     .slice(-MAX_HISTORY_MESSAGES)
     .map(item => ({ role: item.role, text: item.text.slice(0, MAX_HISTORY_MESSAGE_CHARS) }));
 }
-
+ 
 // Укорачивает историю так, чтобы session_state гарантированно влезал в лимит Яндекса.
 function fitStateHistory(history) {
   const items = safeHistory(history).map(item => ({
@@ -139,20 +155,29 @@ function fitStateHistory(history) {
   while (items.length && items[0].role !== "user") items.shift();
   return items;
 }
+ 
+function rememberTurn(history, userText, answer) {
+  return [
+    ...safeHistory(history),
+    { role: "user", text: String(userText || "").slice(0, MAX_HISTORY_MESSAGE_CHARS) },
+    { role: "model", text: String(answer || "").slice(0, MAX_HISTORY_MESSAGE_CHARS) }
+  ].slice(-MAX_HISTORY_MESSAGES);
+}
 
 // ---------- Дата и время ----------
-
+ 
 function resolveTimezone(value) {
   const zone = typeof value === "string" ? value.trim() : "";
-  if (!zone || /^(utc|gmt|etc\/utc|etc\/gmt)$/i.test(zone)) return DEFAULT_TIMEZONE;
+  if (!zone) return DEFAULT_TIMEZONE;
   try {
+    // UTC и GMT — полноценные часовые пояса, их нельзя подменять московским временем.
     new Intl.DateTimeFormat("ru-RU", { timeZone: zone });
     return zone;
   } catch {
     return DEFAULT_TIMEZONE;
   }
 }
-
+ 
 function currentDateTimeText(timezone) {
   return new Intl.DateTimeFormat("ru-RU", {
     timeZone: timezone,
@@ -161,8 +186,37 @@ function currentDateTimeText(timezone) {
   }).format(new Date());
 }
 
-// ---------- Сеть ----------
+// Для вопросов о текущей дате и времени отвечаем напрямую, без генерации Gemini.
+function formatDateTimeAnswer(text, timezone) {
+  const zone = resolveTimezone(timezone);
+  const now = new Date();
+  const value = String(text || "").toLowerCase();
+  const asksTime = /(?:врем|час|который час)/i.test(value);
+  const asksDate = /(?:числ|дат|день недели|день месяца|месяц|год)/i.test(value);
 
+  const date = new Intl.DateTimeFormat("ru-RU", {
+    timeZone: zone,
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+    year: "numeric"
+  }).format(now);
+
+  const time = new Intl.DateTimeFormat("ru-RU", {
+    timeZone: zone,
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23"
+  }).format(now);
+
+  if (asksTime && !asksDate) return `Сейчас ${time}.`;
+  const dateSentence = `Сегодня ${date}${date.endsWith(".") ? "" : "."}`;
+  if (asksTime && asksDate) return `${dateSentence} Сейчас ${time}.`;
+  return `${dateSentence}`;
+}
+ 
+// ---------- Сеть ----------
+ 
 async function fetchJson(url, options, timeoutMs) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(100, timeoutMs));
@@ -174,9 +228,9 @@ async function fetchJson(url, options, timeoutMs) {
     clearTimeout(timer);
   }
 }
-
+ 
 // ---------- Погода (Open-Meteo, ключ не нужен) ----------
-
+ 
 const CITY_PREPOSITIONS = new Set(["в", "во", "для", "по", "около", "возле", "на"]);
 const NOT_A_CITY = new Set([
   "сейчас", "сегодня", "завтра", "послезавтра", "вчера", "выходные", "выходных", "этот", "эти", "эту", "это", "этом",
@@ -189,7 +243,7 @@ const NOT_A_CITY = new Set([
   "вас", "дождь", "снег", "ветер", "жара", "жару", "холод", "гроза", "ливень", "град", "туман", "погода", "погоду",
   "погоде", "прогноз", "прогнозе", "горах", "лесу", "море", "моря"
 ]);
-
+ 
 function normalizeWords(text) {
   return String(text || "")
     .toLowerCase()
@@ -197,15 +251,15 @@ function normalizeWords(text) {
     .split(/\s+/)
     .filter(Boolean);
 }
-
+ 
 function unique(list) {
   return [...new Set(list.filter(Boolean))];
 }
-
+ 
 function isPlaceWord(word) {
   return /^[a-zа-яё][a-zа-яё-]+$/i.test(word) && !NOT_A_CITY.has(word) && !CITY_PREPOSITIONS.has(word);
 }
-
+ 
 // Возвращает варианты названия города из фразы («в Нижнем Новгороде» -> ["нижнем новгороде", "нижнем"]).
 function cityCandidates(text, wholeReply = false) {
   const words = normalizeWords(text);
@@ -222,7 +276,7 @@ function cityCandidates(text, wholeReply = false) {
   }
   return [];
 }
-
+ 
 async function geocodeCity(candidates, timeoutMs) {
   const startedAt = Date.now();
   // Если слово стоит в падеже («Москве»), пробуем ещё и укороченный вариант.
@@ -248,7 +302,7 @@ async function geocodeCity(candidates, timeoutMs) {
   }
   return null;
 }
-
+ 
 async function fetchForecast(place, timeoutMs) {
   const params = new URLSearchParams({
     latitude: String(place.latitude),
@@ -263,18 +317,18 @@ async function fetchForecast(place, timeoutMs) {
   if (!response.ok) throw new Error(`OPEN_METEO_HTTP_${response.status}`);
   return data;
 }
-
+ 
 const roundNum = value => (typeof value === "number" && Number.isFinite(value) ? Math.round(value) : null);
 const withUnit = (value, unit) => (roundNum(value) === null ? null : `${roundNum(value)} ${unit}`);
-
+ 
 function formatWeather(place, data) {
   const cur = data?.current;
   const daily = data?.daily;
   if (!cur || !daily || !Array.isArray(daily.time)) return null;
-
+ 
   const where = place.country && place.name !== place.country ? `${place.name}, ${place.country}` : place.name;
   const lines = [`Погода: ${where}. Данные Open-Meteo, местное время ${String(cur.time || "").replace("T", " ")}.`];
-
+ 
   const now = [
     withUnit(cur.temperature_2m, "°C"),
     withUnit(cur.apparent_temperature, "°C") && `ощущается как ${withUnit(cur.apparent_temperature, "°C")}`,
@@ -284,7 +338,7 @@ function formatWeather(place, data) {
     withUnit(cur.relative_humidity_2m, "%") && `влажность ${withUnit(cur.relative_humidity_2m, "%")}`
   ].filter(Boolean);
   lines.push(`Сейчас: ${now.join(", ")}.`);
-
+ 
   const labels = ["Сегодня", "Завтра", "Послезавтра"];
   daily.time.slice(0, 4).forEach((day, i) => {
     const dateText = new Intl.DateTimeFormat("ru-RU", {
@@ -300,10 +354,10 @@ function formatWeather(place, data) {
     ].filter(Boolean);
     lines.push(`${labels[i] || "Через 3 дня"} (${dateText}): ${parts.join(", ")}.`);
   });
-
+ 
   return lines.join("\n");
 }
-
+ 
 async function getWeatherContext(text, effective, timeoutMs) {
   const startedAt = Date.now();
   const left = () => timeoutMs - (Date.now() - startedAt);
@@ -311,17 +365,17 @@ async function getWeatherContext(text, effective, timeoutMs) {
     let candidates = cityCandidates(text);
     if (!candidates.length && effective !== text) candidates = cityCandidates(text, true);
     if (!candidates.length && effective !== text) candidates = cityCandidates(effective);
-
+ 
     let place = HOME_PLACE;
     if (candidates.length && !candidates.includes("сочи")) {
       place = await geocodeCity(candidates, left());
       if (!place) {
         return left() < 250
           ? WEATHER_FAILED
-          : `Погода: город «${candidates[0]}» не удалось найти. Скажи пользователю, что не нашла такой город, и попроси назвать его ещё раз.`;
+          : `Не удалось найти город «${candidates[0]}». Назови, пожалуйста, город ещё раз.`;
       }
     }
-
+ 
     if (left() < 250) return WEATHER_FAILED;
     const forecast = await fetchForecast(place, left());
     return formatWeather(place, forecast) || WEATHER_FAILED;
@@ -330,9 +384,9 @@ async function getWeatherContext(text, effective, timeoutMs) {
     return WEATHER_FAILED;
   }
 }
-
+ 
 // ---------- Новости и поиск (Serper) ----------
-
+ 
 async function serperRequest(endpoint, payload, timeoutMs) {
   const key = process.env.SERPER_API_KEY;
   if (!key || timeoutMs < 200) return null;
@@ -359,14 +413,14 @@ async function serperRequest(endpoint, payload, timeoutMs) {
     return null;
   }
 }
-
+ 
 const NEWS_FILLER = new Set([
   "расскажи", "скажи", "подскажи", "алиса", "пожалуйста", "какие", "какая", "какой", "что", "нового", "новое",
   "новенького", "новости", "новость", "последние", "последняя", "свежие", "свежая", "самые", "главные", "важные",
   "происходит", "случилось", "произошло", "события", "событий", "сегодня", "сейчас", "про", "об", "о", "в", "во",
   "мире", "мир", "по", "на", "тему", "теме", "за", "сводка", "сводку", "и", "а", "ещё", "еще", "есть", "там"
 ]);
-
+ 
 function newsQuery(text) {
   const topic = String(text || "")
     .toLowerCase()
@@ -375,7 +429,7 @@ function newsQuery(text) {
     .join(" ");
   return topic.length >= 3 ? `${topic} новости` : "главные новости мира";
 }
-
+ 
 function formatNewsItem(item, index) {
   const title = String(item.title || "").slice(0, 160);
   const source = String(item.source || "").slice(0, 60);
@@ -384,13 +438,13 @@ function formatNewsItem(item, index) {
   const meta = [source, date].filter(Boolean).join(", ");
   return `${index + 1}. ${title}${meta ? ` (${meta})` : ""}${snippet ? `: ${snippet}` : ""}`;
 }
-
+ 
 async function getNewsContext(text, timeoutMs) {
   if (!process.env.SERPER_API_KEY) return NEWS_FAILED;
   const startedAt = Date.now();
   const query = newsQuery(text);
   const worldwide = /в мире|мировы|за рубеж|международн/i.test(text);
-
+ 
   // Сначала новости за сутки, если их нет — за неделю.
   for (const tbs of ["qdr:d", "qdr:w"]) {
     const left = timeoutMs - (Date.now() - startedAt);
@@ -407,36 +461,41 @@ async function getNewsContext(text, timeoutMs) {
   }
   return NEWS_FAILED;
 }
-
+ 
 async function getWebContext(query, timeoutMs) {
-  if (!process.env.SERPER_API_KEY) return "";
+  if (!process.env.SERPER_API_KEY) {
+    return "Поиск в интернете пока не настроен: на сервере не найден ключ SERPER_API_KEY. Проверь переменные окружения в Vercel.";
+  }
   const data = await serperRequest("search", { q: query, gl: "ru", hl: "ru", num: 3 }, timeoutMs);
   if (!data) return SEARCH_FAILED;
 
-  const items = (Array.isArray(data.organic) ? data.organic : [])
-    .slice(0, 3)
-    .map((item, i) => {
-      const title = String(item.title || "").slice(0, 180);
-      const snippet = String(item.snippet || "").slice(0, 350);
-      return `${i + 1}. ${title}: ${snippet}`.trim();
-    });
-
-  // Для курса валют и похожих запросов Google часто отдаёт структурированный блок без полей answer/snippet.
+  const parts = [];
   const box = data.answerBox;
-  const answerBox = box?.answer || box?.snippet || (box && typeof box === "object" ? JSON.stringify(box) : "");
-  if (answerBox) items.unshift(`Краткий ответ поисковика: ${String(answerBox).slice(0, 350)}`);
-  return items.length
-    ? `Результаты поиска в интернете:\n${items.join("\n")}`
-    : "Поиск в интернете ничего не нашёл по этому запросу.";
-}
+  const answerBox = box?.answer || box?.snippet;
+  if (answerBox) parts.push(String(answerBox).slice(0, 320));
 
+  const items = (Array.isArray(data.organic) ? data.organic : []).slice(0, 2);
+  for (const item of items) {
+    const title = String(item.title || "").trim().slice(0, 150);
+    const snippet = String(item.snippet || "").trim().slice(0, 260);
+    const source = (() => {
+      try { return item.link ? new URL(item.link).hostname.replace(/^www\./, "") : ""; }
+      catch { return ""; }
+    })();
+    if (title || snippet) parts.push(`${title}${source ? `, источник ${source}` : ""}${snippet ? `. ${snippet}` : ""}`);
+  }
+
+  if (!parts.length) return "Поиск в интернете не нашёл подходящих результатов по этому запросу.";
+  return `Нашла в интернете. ${parts.join(". Следующий результат: ")}`;
+}
+ 
 // Собирает свежие данные: погода, новости и поиск работают параллельно.
 async function gatherContext(text, effective, timeoutMs) {
   const wantsWeather = isWeatherIntent(effective);
   const wantsNews = isNewsIntent(effective);
   const wantsWeb = !wantsWeather && !wantsNews && isSearchIntent(effective);
   if (!wantsWeather && !wantsNews && !wantsWeb) return "";
-
+ 
   const tasks = [];
   if (wantsWeather) tasks.push(getWeatherContext(text, effective, timeoutMs));
   if (wantsNews) tasks.push(getNewsContext(effective, timeoutMs));
@@ -444,34 +503,34 @@ async function gatherContext(text, effective, timeoutMs) {
   const parts = await Promise.all(tasks);
   return parts.filter(Boolean).join("\n\n");
 }
-
+ 
 // ---------- Gemini ----------
-
+ 
 async function askGemini(text, history, context, timeoutMs, timezone) {
   const key = process.env.GEMINI_API_KEY;
   if (!key) throw new Error("MISSING_GEMINI_KEY");
   if (timeoutMs < 250) throw new Error("TIME_BUDGET_EXHAUSTED");
-
+ 
   const model = String(process.env.GEMINI_MODEL || DEFAULT_MODEL).trim();
   if (!/^[A-Za-z0-9._-]+$/.test(model)) throw new Error("INVALID_MODEL_NAME");
-
+ 
   const zone = resolveTimezone(timezone);
   const systemText =
     `${SYSTEM_PROMPT} ` +
     `Тебя запускает языковая модель ${model} от Google (семейство Gemini). Если спрашивают, на какой модели ты работаешь, назови её. ` +
     `Сейчас у пользователя: ${currentDateTimeText(zone)} (часовой пояс ${zone}). Всегда считай эту дату текущей. ` +
     "Используй её, когда спрашивают про сегодняшнее число, день недели, месяц, год или время, а также для слов «сегодня», «завтра» и «вчера».";
-
+ 
   const contents = safeHistory(history).map(item => ({
     role: item.role,
     parts: [{ text: item.text }]
   }));
-
+ 
   const prompt = context
     ? `${text}\n\nСвежие данные (получены только что, используй их вместо своих знаний):\n${context}\nИспользуй только то, что относится к вопросу.`
     : text;
   contents.push({ role: "user", parts: [{ text: prompt }] });
-
+ 
   const { response, data } = await fetchJson(
     `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
     {
@@ -484,14 +543,14 @@ async function askGemini(text, history, context, timeoutMs, timezone) {
         systemInstruction: { parts: [{ text: systemText }] },
         contents,
         generationConfig: {
-          temperature: 0.5,
-          maxOutputTokens: 400
+          maxOutputTokens: 240,
+          thinkingConfig: { thinkingLevel: "MINIMAL" }
         }
       })
     },
     Math.min(GEMINI_TIMEOUT_MS, timeoutMs)
   );
-
+ 
   if (!response.ok) {
     const status = Number(response.status);
     console.error("Gemini request failed with HTTP", status);
@@ -499,13 +558,13 @@ async function askGemini(text, history, context, timeoutMs, timezone) {
     if (status === 429) throw new Error("GEMINI_QUOTA");
     throw new Error("GEMINI_REQUEST_FAILED");
   }
-
+ 
   const candidate = data?.candidates?.[0];
   const answer = (candidate?.content?.parts || [])
     .map(part => typeof part.text === "string" ? part.text : "")
     .join("")
     .trim();
-
+ 
   if (!answer) {
     if (data?.promptFeedback?.blockReason) throw new Error("GEMINI_BLOCKED");
     throw new Error("GEMINI_EMPTY_RESPONSE");
@@ -515,7 +574,7 @@ async function askGemini(text, history, context, timeoutMs, timezone) {
   }
   return answer;
 }
-
+ 
 function errorForUser(error) {
   switch (error?.message) {
     case "MISSING_GEMINI_KEY":
@@ -532,7 +591,7 @@ function errorForUser(error) {
       return "Не получилось получить ответ от нейросети. Попробуйте ещё раз чуть позже.";
   }
 }
-
+ 
 export default async function handler(req, res) {
   if (req.method === "GET") {
     return res.status(200).json({
@@ -556,42 +615,56 @@ export default async function handler(req, res) {
 
   if (!text) {
     return res.status(200).json(aliceResponse(
-      "Привет! Я могу ответить на вопрос, назвать погоду или рассказать последние новости. Что хочешь узнать?",
+      "Привет! Я могу ответить на вопросы, проверить погоду, найти информацию в интернете или рассказать новости. Что хочешь узнать?",
       false,
       oldHistory
     ));
   }
 
+  // Дата и время вычисляются локально: это быстро и не зависит от ответа Gemini.
+  if (isDateTimeQuestion(text)) {
+    const answer = formatDateTimeAnswer(text, timezone);
+    return res.status(200).json(aliceResponse(answer, false, rememberTurn(oldHistory, text, answer)));
+  }
+
   try {
-    let context = "";
-    if (!isDateTimeQuestion(text)) {
-      const effective = buildEffectiveQuery(text, oldHistory);
-      const toolsBudget = Math.min(TOOLS_TIMEOUT_MS, Math.max(0, remainingMs() - 2200));
-      context = await gatherContext(text, effective, toolsBudget);
+    const effective = buildEffectiveQuery(text, oldHistory);
+    const toolBudget = Math.max(300, Math.min(TOOLS_TIMEOUT_MS, remainingMs() - 350));
+
+    // Свежие данные возвращаем напрямую. Второй сетевой запрос к Gemini здесь
+    // увеличивал задержку и мог вытолкнуть навык за лимит Алисы в 4,5 секунды.
+    let liveAnswer = null;
+    if (isWeatherIntent(effective)) {
+      liveAnswer = await getWeatherContext(text, effective, toolBudget);
+    } else if (isNewsIntent(effective)) {
+      liveAnswer = await getNewsContext(effective, toolBudget);
+    } else if (isSearchIntent(effective)) {
+      liveAnswer = await getWebContext(effective, toolBudget);
+    }
+
+    if (liveAnswer !== null) {
+      const answer = String(liveAnswer || SEARCH_FAILED);
+      console.log(`[alice] live request completed in ${Date.now() - startedAt}ms`);
+      return res.status(200).json(aliceResponse(answer, false, rememberTurn(oldHistory, text, answer)));
     }
 
     const answer = await askGemini(
       text,
       oldHistory,
-      context,
+      "",
       Math.max(0, Math.min(GEMINI_TIMEOUT_MS, remainingMs() - GEMINI_RESERVE_MS)),
       timezone
     );
 
-    const history = [
-      ...oldHistory,
-      { role: "user", text: text.slice(0, MAX_HISTORY_MESSAGE_CHARS) },
-      { role: "model", text: answer.slice(0, MAX_HISTORY_MESSAGE_CHARS) }
-    ].slice(-MAX_HISTORY_MESSAGES);
-
-    return res.status(200).json(aliceResponse(answer, false, history));
+    console.log(`[alice] Gemini request completed in ${Date.now() - startedAt}ms`);
+    return res.status(200).json(aliceResponse(answer, false, rememberTurn(oldHistory, text, answer)));
   } catch (error) {
     const safeError = error?.name === "AbortError" ? new Error("TIME_BUDGET_EXHAUSTED") : error;
     console.warn("Alice webhook returned a fallback response:", safeError?.message || "unknown error");
     return res.status(200).json(aliceResponse(errorForUser(safeError), false, oldHistory));
   }
 }
-
+ 
 export {
   aliceResponse,
   fitAliceText,
@@ -606,5 +679,7 @@ export {
   newsQuery,
   formatWeather,
   currentDateTimeText,
+  formatDateTimeAnswer,
+  rememberTurn,
   resolveTimezone
 };
